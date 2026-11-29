@@ -10,6 +10,7 @@ import androidx.annotation.Nullable;
 
 import org.java_websocket.client.WebSocketClient;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -71,6 +72,81 @@ public class TransferFileSender {
                 }
             }
         });
+    }
+
+    public void sendImageBytes(byte[] imageBytes, String display, @androidx.annotation.Nullable TransferCallback callback){
+        if(imageBytes == null || imageBytes.length == 0){
+            throw new IllegalArgumentException("Image bytes is null or empty");
+        }
+
+        if(display == null || display.trim().isEmpty()){
+            throw new IllegalArgumentException("Display name is invalid");
+        }
+
+        executor.execute(()->{
+            try(InputStream input = new ByteArrayInputStream(imageBytes)){
+                doSendStream(input,display,imageBytes.length,callback);
+                if(callback != null){
+                    callback.onSuccess();
+                }
+            } catch(Exception e){
+                Log.e(TAG,"Error in byte transfer", e);
+                if(callback != null){
+                    callback.onFailure(e);
+                }
+            }
+        });
+    }
+
+    private void doSendStream(InputStream input, String displayName, long fileSize, @androidx.annotation.Nullable TransferCallback callback) throws Exception{
+        if(!isOpen()){
+            throw new IllegalArgumentException("websocket is not connected");
+        }
+
+        String transferId = TransferFileMetadata.newtransferId();
+        String encodeName = encodeFilename(displayName);
+
+        String startmessage = TransferProtocol.START + "|" + transferId + "|" + fileSize + "|" + encodeName;
+        webSocketClient.send(startmessage);
+
+        String expectReply = TransferProtocol.START_OK + "|" + transferId;
+        expectReply(expectReply);
+
+        long totalSent = 0;
+        long chunkidx = 0;
+        byte[] buffer = new byte[CHUNK_SIZE];
+        int read;
+
+        while((read = input.read(buffer))!=-1){
+            if(!webSocketClient.isOpen()){
+                throw new IOException("websocketclient is not connected");
+            }
+            byte[] chunk = new byte[read];
+            System.arraycopy(buffer,0,chunk,0,read);
+            webSocketClient.send(chunk);
+
+            String replyexpected = TransferProtocol.START_OK + "|" + transferId + "|" +chunkidx;
+            expectReply(replyexpected);
+
+            totalSent+=read;
+            chunkidx++;
+
+            if(callback!=null){
+                callback.onProgress(totalSent,fileSize);
+            }
+        }
+
+        if(totalSent!=fileSize){
+            throw new IOException("File sent is :"+ fileSize + "but recieved is:"+totalSent);
+        }
+
+        String endmessage = TransferProtocol.END + "|" + transferId + "|" + totalSent;
+        webSocketClient.send(endmessage);
+
+        String endmessageexpected = TransferProtocol.DONE + "|" + transferId + "|" + totalSent;
+        // The receiver may need time to publish the completed file to MediaStore before
+        // acknowledging it. Do not close the socket during that commit window.
+        expectReply(endmessageexpected, FINAL_ACK_TIMEOUT_SECONDS);
     }
 
     void doSendFile(ContentResolver resolver,Uri uri) throws Exception{

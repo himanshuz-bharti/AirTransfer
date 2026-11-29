@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
@@ -26,12 +27,14 @@ import android.util.Size;
 import android.view.WindowManager;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -50,6 +53,7 @@ import com.example.myapplication.RecieveImageActivity;
 import com.example.myapplication.ui.GestureDebugOverlay;
 import com.example.myapplication.ui.TransferEffectOverlay;
 import com.example.myapplication.ui.ReceiverStatusOverlay;
+import com.example.myapplication.utils.ScreenContentBounds;
 import com.example.myapplication.vision.HandGestureController;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
@@ -71,6 +75,7 @@ public class AirTransferService extends LifecycleService {
     }
 
     private static final int RECIEVER_PORT = 8080;
+    private static final int JPEG_QUALITY = 95;
     // Allow slow receivers to commit large images and return the final DONE reply.
     private static final long SENDER_TIMEOUT_MS = 360000L;
     private static final long SENDER_MATCH_TIMEOUT_MS = 300000L;
@@ -107,6 +112,8 @@ public class AirTransferService extends LifecycleService {
     private int connectedSenderRemotePort = -1;
     private String connectedSenderIdentity;
     private Uri pendingItemUri;
+    private byte[] pendingItemBytes;
+    private String pendingDisplayName;
 
     private static final String TAG = "AirTransferService";
     private static final String CHANNEL_ID = "air_transfer";
@@ -205,6 +212,10 @@ public class AirTransferService extends LifecycleService {
                 stopEverything("Stopped by overlay control", true));
         createNotificationChannel();
         initializeNSD();
+    }
+
+    private boolean hasPendingItem(){
+        return pendingItemUri != null || pendingItemBytes !=null;
     }
 
     private void initializeHandGestureController() {
@@ -647,6 +658,8 @@ public class AirTransferService extends LifecycleService {
         }
         roleState = RoleState.SENDER_ADVERTISING;
         pendingItemUri = null;
+        pendingItemBytes = null;
+        pendingDisplayName = null;
         pendingReciever = null;
         setDiscoveryStatus("Advertising sender offer");
         setConnectionStatus("Waiting for receiver");
@@ -675,7 +688,7 @@ public class AirTransferService extends LifecycleService {
                                 finishSenderAttempt("Could not get screen capture");
                                 return;
                             }
-                            showStatus("Searching for receiver while matching Gallery image");
+                       //     showStatus("Searching for receiver while matching Gallery image");
                         });
                     }
 
@@ -690,7 +703,7 @@ public class AirTransferService extends LifecycleService {
                     }
                 });
 
-        showStatus("Finding reciever and gallery matching started");
+       // showStatus("Finding reciever and gallery matching started");
     }
 
     private void startReceiverMode(){
@@ -1415,6 +1428,22 @@ public class AirTransferService extends LifecycleService {
                         Log.i(TAG,"No matching candidate was found. Images checked:"+
                                 matchResult.galleryImagesChecked);
 
+                        Rect content = ScreenContentBounds.getContentRect(getApplicationContext(),bitmapForMatching.getWidth(),bitmapForMatching.getHeight());
+
+                        Log.i(TAG,"crop rect: left="+content.left + "top="+content.top + "right="+content.right+"bottom="+content.bottom);
+                        byte[] jpegBytes = cropToRectJpeg(bitmapForMatching,content);
+
+                        if(jpegBytes!=null){
+                            final String displayName = "screen_"+System.currentTimeMillis() + ".jpg";
+                            final byte[] pendingbytes = jpegBytes;
+                            mainHandler.post(() ->{
+                                if(operationGeneration == matchGeneration){
+                                    onVisibleImageReady(pendingbytes,displayName);
+                                }
+                            });
+                            return;
+                        }
+
                         mainHandler.post(() -> {
                             if (operationGeneration == matchGeneration) {
                                 finishSenderAttempt("No gallery image match was found.");
@@ -1493,6 +1522,65 @@ public class AirTransferService extends LifecycleService {
         }
     }
 
+    private byte[] cropToRectJpeg(Bitmap screenshot, Rect content){
+        if(screenshot == null || screenshot.isRecycled() || content == null || content.width()<64 || content.height()<64){
+            Log.w(TAG,"invalid screenshot image or rect");
+            return null;
+        }
+        Bitmap cropped = null;
+        try{
+            cropped = Bitmap.createBitmap(screenshot,content.left,content.top,content.width(),content.height());
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            if(!cropped.compress(Bitmap.CompressFormat.JPEG,JPEG_QUALITY,output)){
+                return null;
+            }
+            byte[] bytes = output.toByteArray();
+            return bytes.length>0?bytes:null;
+        } catch(RuntimeException error){
+            Log.e(TAG,"Could not encode the content crop",error);
+            return null;
+        } finally{
+            if(cropped!=null && cropped!=screenshot && !cropped.isRecycled()){
+                cropped.recycle();
+            }
+        }
+    }
+
+    private void onVisibleImageReady(byte[] jpegBytes,String displayName){
+        if(roleState != RoleState.SENDER_WAITING){
+            Log.i(TAG,"Sender operation may have timed out while gallery matching");
+            return;
+        }
+
+        if(jpegBytes == null || jpegBytes.length == 0){
+            finishSenderAttempt("Image byte is null");
+            return;
+        }
+
+        transferEffectOverlay.show(TransferEffectOverlay.Phase.MATCHED);
+        pendingItemBytes = jpegBytes;
+        pendingDisplayName = displayName;
+
+        Log.i(TAG,"Image bytes ready for transfer");
+        setTransferStatus("Image ready");
+
+        setDiscoveryStatus(pendingReciever == null
+                ? "Sender advertised; searching for receiver"
+                : "Receiver found");
+        setConnectionStatus(pendingReciever == null
+                ? "Waiting for receiver"
+                : "Ready to connect");
+        showPeerStatus(pendingReciever == null
+                ? "Image matched; searching for receiver"
+                : "Receiver: " + formatPeer(pendingReciever));
+        setOverlayOperationStatus(pendingReciever == null
+                ? "Image matched; waiting for receiver"
+                : "Image matched; connecting to receiver");
+
+        scheduleSenderTimeout(SENDER_NO_RECEIVER_TIMEOUT_MS);
+        maybeConnectToReciever();
+    }
+
     private void onGalleryMatchReady(Uri matchedUri){
         if(roleState != RoleState.SENDER_WAITING){
             Log.i(TAG,"Sender operation may have timed out while gallery matching");
@@ -1536,7 +1624,7 @@ public class AirTransferService extends LifecycleService {
             Log.e(TAG,"Cannot connect, Sender is not waiting.Sender:"+roleState);
             return;
         }
-        if(pendingItemUri == null){
+        if(!hasPendingItem()){
             Log.e(TAG,"Image is not ready yet. waiting for gallery matching.");
             return;
         }
@@ -1769,7 +1857,7 @@ public class AirTransferService extends LifecycleService {
                 || webSocketClient != connectedClient) {
             return;
         }
-        if(pendingItemUri == null || pendingReciever == null || fileSender == null){
+        if(!hasPendingItem() || pendingReciever == null || fileSender == null){
             finishSenderAttempt("Sender was not ready after connection");
             return;
         }
@@ -1784,41 +1872,46 @@ public class AirTransferService extends LifecycleService {
         setTransferStatus("Sending image 0%");
         setOverlayOperationStatus("Sending image to " + pendingReciever.deviceName);
         Uri uritosend = pendingItemUri;
-        fileSender.sendFile(getContentResolver(), uritosend,
-                new TransferFileSender.TransferCallback() {
-                    @Override
-                    public void onProgress(long bytesSent, long totalBytes) {
-                        mainHandler.post(() -> {
-                            if (webSocketClient == connectedClient
-                                    && roleState == RoleState.SENDER_SENDING) {
-                                int percent = totalBytes <= 0 ? 0 : (int) Math.min(100L,
-                                        (bytesSent * 100L) / totalBytes);
-                                setTransferStatus("Sending image " + percent + "%");
-                                scheduleSenderTimeout(SENDER_TIMEOUT_MS);
-                            }
-                        });
-                    }
+        TransferFileSender.TransferCallback transferCallback = new TransferFileSender.TransferCallback(){
+                @Override
+                public void onProgress(long bytesSent, long totalBytes) {
+                    mainHandler.post(() -> {
+                        if (webSocketClient == connectedClient
+                                && roleState == RoleState.SENDER_SENDING) {
+                            int percent = totalBytes <= 0 ? 0 : (int) Math.min(100L,
+                                    (bytesSent * 100L) / totalBytes);
+                            setTransferStatus("Sending image " + percent + "%");
+                            scheduleSenderTimeout(SENDER_TIMEOUT_MS);
+                        }
+                    });
+                }
 
-                    @Override
-                    public void onSuccess() {
-                        mainHandler.post(() -> {
-                            if (webSocketClient == connectedClient) {
-                                finishSenderAttempt("Image transfer completed.",true);
-                            }
-                        });
-                    }
+                @Override
+                public void onSuccess() {
+                    mainHandler.post(() -> {
+                        if (webSocketClient == connectedClient) {
+                            finishSenderAttempt("Image transfer completed.",true);
+                        }
+                    });
+                }
 
-                    @Override
-                    public void onFailure(Exception error) {
-                        Log.e(TAG, "Image transfer failed", error);
-                        mainHandler.post(() -> {
-                            if (webSocketClient == connectedClient) {
-                                finishSenderAttempt("Image transfer failed.",false);
-                            }
-                        });
-                    }
-                });
+                @Override
+                public void onFailure(Exception error) {
+                    Log.e(TAG, "Image transfer failed", error);
+                    mainHandler.post(() -> {
+                        if (webSocketClient == connectedClient) {
+                            finishSenderAttempt("Image transfer failed.",false);
+                        }
+                    });
+                }
+        };
 
+        if(pendingItemBytes!=null){
+            fileSender.sendImageBytes(pendingItemBytes,pendingDisplayName,transferCallback);
+        }
+        else{
+            fileSender.sendFile(getContentResolver(), uritosend, transferCallback);
+        }
     }
 
     private Bitmap imageToBitmap(Image image){
@@ -2001,6 +2094,8 @@ public class AirTransferService extends LifecycleService {
         }
         pendingReciever = null;
         pendingItemUri = null;
+        pendingItemUri = null;
+        pendingDisplayName = null;
         roleState = RoleState.IDLE;
         setDiscoveryStatus("Idle");
         setConnectionStatus("Disconnected");
@@ -2028,6 +2123,8 @@ public class AirTransferService extends LifecycleService {
         roleState = RoleState.IDLE;
         senderDeadlineAtMs = 0L;
         pendingItemUri = null;
+        pendingItemUri = null;
+        pendingDisplayName = null;
         pendingReciever = null;
         connectedSenderHost = null;
         connectedSenderRemotePort = -1;
